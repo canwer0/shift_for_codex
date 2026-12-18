@@ -1,0 +1,8 @@
+bin/
+obj/
+.check/
+.dotnet/
+*.user
+*.pdb
+*.exe
+auth.json

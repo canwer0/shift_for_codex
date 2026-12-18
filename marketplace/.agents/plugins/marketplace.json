@@ -1,0 +1,20 @@
+{
+  "name": "orbit-local",
+  "interface": {
+    "displayName": "Shift · Локальные плагины"
+  },
+  "plugins": [
+    {
+      "name": "shift",
+      "source": {
+        "source": "local",
+        "path": "./plugins/shift"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

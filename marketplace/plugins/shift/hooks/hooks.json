@@ -1,0 +1,18 @@
+{
+  "description": "При начале локальной сессии запустить Shift в трее Windows. Лимиты проверяются раз в минуту.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "^(startup|resume)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "true",
+            "commandWindows": "powershell.exe -NoProfile -NonInteractive -Command \"Start-Process -FilePath (Join-Path ([Environment]::GetEnvironmentVariable('PLUGIN_ROOT')) 'bin\\Shift.exe') -ArgumentList '--tray' -WindowStyle Hidden\"",
+            "timeout": 8
+          }
+        ]
+      }
+    ]
+  }
+}
