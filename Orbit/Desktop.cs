@@ -53,6 +53,17 @@ sealed partial class Desktop(string exe)
         return id;
     }
 
+    // A Store update can leave the previous build running for days.
+    internal static bool MatchesPackage(string installed, string? running)
+    {
+        if (string.Equals(installed, running, StringComparison.OrdinalIgnoreCase)) return true;
+        if (running == null) return false;
+        const string pattern = @"^(?<root>.+\\WindowsApps\\)OpenAI\.Codex_\d+\.\d+\.\d+\.\d+_x64__2p2nqsd0c76g0\\app\\(?:ChatGPT|Codex)\.exe$";
+        var a = System.Text.RegularExpressions.Regex.Match(installed, pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        var b = System.Text.RegularExpressions.Regex.Match(running, pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return a.Success && b.Success && StringComparer.OrdinalIgnoreCase.Equals(a.Groups["root"].Value, b.Groups["root"].Value);
+    }
+
     // Only match the main process of this Store package and Orbit's exact data path.
     public Task<Dictionary<Guid,int>> Windows(IEnumerable<Profile> profiles)
     {
@@ -60,18 +71,18 @@ sealed partial class Desktop(string exe)
         return Task.Run(() =>
         {
             var result = new Dictionary<Guid, int>();
-            var name = Path.GetFileName(exe);
             dynamic locator = Activator.CreateInstance(Type.GetTypeFromProgID("WbemScripting.SWbemLocator")!)!;
             dynamic service = locator.ConnectServer(".", @"root\cimv2");
-            foreach (dynamic row in service.ExecQuery($"SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name='{name}'"))
+            foreach (dynamic row in service.ExecQuery("SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name='ChatGPT.exe' OR Name='Codex.exe'"))
             {
                 string? path = row.Properties_.Item("ExecutablePath").Value as string, cmd = row.Properties_.Item("CommandLine").Value as string;
-                if (!string.Equals(path, exe, StringComparison.OrdinalIgnoreCase) || cmd == null || cmd.Contains("--type=")) continue;
+                if (!MatchesPackage(exe, path) || cmd == null || cmd.Contains("--type=")) continue;
                 var p = items.FirstOrDefault(x => x.Default
                     ? !cmd.Contains("--user-data-dir", StringComparison.OrdinalIgnoreCase)
                     : cmd.Contains("--user-data-dir=" + x.Data + "\"", StringComparison.OrdinalIgnoreCase) ||
                       cmd.EndsWith("--user-data-dir=" + x.Data, StringComparison.OrdinalIgnoreCase));
-                if (p != null) result[p.Id] = Convert.ToInt32(row.Properties_.Item("ProcessId").Value);
+                if (p != null && !result.TryAdd(p.Id, Convert.ToInt32(row.Properties_.Item("ProcessId").Value)))
+                    throw new IOException("Открыто несколько экземпляров одного профиля Codex. Закройте лишние окна через Ctrl+Q.");
             }
             return result;
         });
@@ -82,11 +93,14 @@ sealed partial class Desktop(string exe)
         try
         {
             using var p = Process.GetProcessById(id);
-            return string.Equals(p.MainModule?.FileName, exe, StringComparison.OrdinalIgnoreCase) ? p.MainWindowHandle : 0;
+            return MatchesPackage(exe, p.MainModule?.FileName) ? p.MainWindowHandle : 0;
         }
         catch { return 0; }
     }
-    public async Task<bool> Open(Profile profile, int existing = 0, int? expectedForeground = null, bool launch = true)
+    public WindowPosition? Capture(int pid) => WindowPosition.Read(Window(pid));
+
+    public async Task<bool> Open(Profile profile, int existing = 0, int? expectedForeground = null, bool launch = true,
+        WindowPosition? placement = null)
     {
         var handle = existing == 0 ? 0 : ProfileWindows.Reveal(existing);
         if (handle != 0)
@@ -108,10 +122,17 @@ sealed partial class Desktop(string exe)
             using var p = Process.Start(info)!;
             for (int i = 0; i < 50; i++)
             {
-                await Task.Delay(250);
+                await Task.Delay(i < 12 ? 90 : 300);
                 handle = Window(p.Id);
                 if (handle == 0 && existing != 0) handle = Window(existing);
                 if (handle != 0) break;
+            }
+            if (handle != 0 && placement is { } pos)
+            {
+                pos.Apply(handle,p.Id);
+                // Chromium can run a second layout pass as its renderer loads.
+                await Task.Delay(180);
+                if (Window(p.Id) == handle && !IsIconic(handle)) pos.Apply(handle,p.Id);
             }
         }
         if (handle == 0) return false;
@@ -128,4 +149,3 @@ sealed partial class Desktop(string exe)
         return false;
     }
 }
-

@@ -8,8 +8,14 @@ static class Program
     static int Main(string[] args)
     {
         if (args is ["--test"]) return Checks.Run();
+        if (args is ["--verify-sync"])
+        {
+            try { LocalHistory.Verify(Settings.Load().Profiles.ToArray()); return 0; }
+            catch (Exception ex) { Console.Error.WriteLine(ex.Message); return 62; }
+        }
         if (args is ["--preview"]) return Checks.Preview();
         if (args is ["--preview-compact"]) return Checks.Preview(true);
+        if (args is ["--preview-settings"]) return Checks.Preview(options: true);
         if (args is ["--check"]) return Checks.Integration().GetAwaiter().GetResult();
         if (args is ["--check-quit"]) return Checks.QuitTest().GetAwaiter().GetResult();
         if (args is ["--retire-hidden"]) return RetireHidden().GetAwaiter().GetResult();

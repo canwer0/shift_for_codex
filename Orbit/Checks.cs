@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
@@ -62,7 +63,7 @@ static class Checks
         await Task.Delay(400);
         return ids.Values.All(Visible) ? 0 : 37;
     }
-    public static int Preview(bool compact = false)
+    public static int Preview(bool compact = false, bool options = false)
     {
         var app = new Application();
         var data = new Settings { Profiles = [Profile.Main, new Profile(Guid.NewGuid(), "Рабочий"), new Profile(Guid.NewGuid(), "Студия")] };
@@ -71,10 +72,13 @@ static class Checks
             data.Profiles[0] = Profile.Main with { Name = "Профиль с очень длинным названием" };
             data.Profiles.Add(new Profile(Guid.NewGuid(), "Запасной"));
             data.Automatic = false;
+            data.DarkTheme = true;
         }
         var window = new MainWindow(data, true);
+        if (options) window.OptionsTab.IsChecked = true;
         var content = (FrameworkElement)window.Content;
-        var size = compact ? new Size(470, 708) : new Size(572, 748);
+        var size = options ? new Size(746, 520) :
+            compact ? new Size(window.MinWidth, 746) : new Size(window.Width, window.Height);
         var scale = compact ? 1.5 : 1;
         VisualTreeHelper.SetRootDpi(window, new DpiScale(scale, scale));
         content.Measure(size);
@@ -92,13 +96,62 @@ static class Checks
         bitmap.Render(drawing);
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(bitmap));
-        using var file = File.Create(compact ? "preview-compact.png" : "preview.png");
+        using var file = File.Create(options ? "preview-settings.png" : compact ? "preview-compact.png" : "preview.png");
         encoder.Save(file);
         app.Shutdown();
         return 0;
     }
+
+    // Exercise WPF bindings off screen. Preview mode never saves settings or starts polling.
+    static int CheckPanel()
+    {
+        var app = new Application();
+        try
+        {
+            var data = new Settings();
+            var panel = new MainWindow(data, preview: true);
+            void Layout(double width)
+            {
+                var size = new Size(width, panel.MinHeight);
+                panel.Layout.Measure(size);
+                panel.Layout.Arrange(new Rect(size));
+                panel.Layout.UpdateLayout();
+            }
+            static void Toggle(ToggleButton button)
+            {
+                button.SetCurrentValue(ToggleButton.IsCheckedProperty, button.IsChecked != true);
+                button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            }
+            Layout(panel.MinWidth);
+            if (!MainWindow.GetCompact(panel.Cards) || panel.Intro.Visibility != Visibility.Visible) return 71;
+            Toggle(panel.QuickAuto);
+            if (data.Automatic || panel.Auto.IsChecked != false) return 72;
+            panel.OptionsTab.IsChecked = true;
+            Layout(750);
+            if (panel.QuickAuto.Visibility != Visibility.Collapsed || panel.Navigation.Width < 100) return 73;
+            Toggle(panel.Auto);
+            Toggle(panel.Single);
+            if (!data.Automatic || panel.QuickAuto.IsChecked != true || data.SingleInstance) return 74;
+            var light = panel.Background;
+            Toggle(panel.DarkMode);
+            if (!data.DarkTheme || light == panel.Background) return 75;
+            panel.Theme.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            panel.ProfilesTab.IsChecked = true;
+            Layout(panel.Width);
+            if (data.DarkTheme || panel.DarkMode.IsChecked != false || MainWindow.GetCompact(panel.Cards)) return 76;
+            return 0;
+        }
+        finally { app.Shutdown(); }
+    }
+
     public static int Run()
     {
+        const string current = @"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.2850.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+        var old = current.Replace("1215.2850","1212.4238");
+        if (!Desktop.MatchesPackage(current,old) ||
+            Desktop.MatchesPackage(current,old.Replace("2p2nqsd0c76g0","other")) ||
+            Desktop.MatchesPackage(current,old.Replace("ChatGPT.exe",@"resources\codex.exe")) ||
+            Desktop.MatchesPackage(current,old.Replace("C:", "D:"))) return 14;
         Usage Parse(string json)
         {
             using var d = JsonDocument.Parse(json);
@@ -134,7 +187,10 @@ static class Checks
         if (Desktop.EnvironmentFor("ChatGPT.exe",third).Environment.ContainsKey("CODEX_SQLITE_HOME") ||
             Desktop.EnvironmentFor("codex.exe",enrolled).Environment["CODEX_SQLITE_HOME"] != Profile.Main.Home) return 12;
         if (Parse("""{"rateLimits":{"primary":{"usedPercent":10},"secondary":{"usedPercent":100},"rateLimitReachedType":"workspace_member_usage_limit_reached"}}""").State != State.Unknown) return 10;
-        return ProjectSidebar.Check();
+        var legacy = ProjectSidebar.Check();
+        if (legacy != 0) return legacy;
+        var sync = SyncChecks.Run();
+        return sync == 0 ? CheckPanel() : sync;
     }
     public static async Task<int> Integration()
     {
@@ -163,4 +219,3 @@ static class Checks
         catch (Exception ex) { Console.Error.WriteLine(ex.ToString()); return 25; }
     }
 }
-

@@ -50,10 +50,11 @@ sealed partial class Desktop
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return process.HasExited; }
     }
 
-    public async Task<bool> LeaveOnly(IReadOnlyList<Profile> profiles, Guid keep, CancellationToken ct, bool hiddenOnly = false, int? expected = null)
+    public async Task<bool> LeaveOnly(IReadOnlyList<Profile> profiles, Guid keep, CancellationToken ct,
+        bool hiddenOnly = false, int? expected = null, Dictionary<Guid,int>? snapshot = null)
     {
         if (!profiles.Any(p => p.Id == keep)) return false;
-        var ids = await Windows(profiles);
+        var ids = snapshot ?? await Windows(profiles);
         if (hiddenOnly && !ids.ContainsKey(keep)) return false;
         foreach (var other in profiles.Where(p => p.Id != keep && ids.ContainsKey(p.Id)))
         {
@@ -62,6 +63,12 @@ sealed partial class Desktop
             if (hiddenOnly && (other.Default || !ProfileWindows.IsTagged(pid))) return false;
             if (!await QuitProfile(other, pid, ct, expected)) return false;
         }
-        return (await Windows(profiles)).Keys.All(key => key == keep);
+        var remaining = await Windows(profiles);
+        if (snapshot != null)
+        {
+            snapshot.Clear();
+            foreach (var pair in remaining) snapshot.Add(pair.Key,pair.Value);
+        }
+        return remaining.Keys.All(key => key == keep);
     }
 }

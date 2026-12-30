@@ -1,6 +1,6 @@
 {
   "name": "shift",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Панель профилей и лимитов Codex для Windows. Переключает аккаунты в официальном приложении.",
   "extensions": {
     "com.openai": {

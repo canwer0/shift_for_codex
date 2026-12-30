@@ -1,5 +1,3 @@
-using System.Runtime.InteropServices;
-
 namespace Orbit;
 
 // Chat history, the project catalogue and turns already live in the shared
@@ -40,13 +38,6 @@ static class ProjectSidebar
         if (!next.Default && next.SharedHistory) Copy(Store(Profile.Main), Store(next));
     }
 
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
-    static extern int sqlite3_open_v2([MarshalAs(UnmanagedType.LPUTF8Str)] string path, out nint db, int flags, nint vfs);
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
-    static extern int sqlite3_exec(nint db, [MarshalAs(UnmanagedType.LPUTF8Str)] string sql, nint callback, nint arg, nint error);
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
-    static extern int sqlite3_close(nint db);
-
     internal static int Check()
     {
         var path = Path.Combine(Path.GetTempPath(), "Shift Тест '" + Guid.NewGuid().ToString("N"));
@@ -54,24 +45,41 @@ static class ProjectSidebar
         string a = Path.Combine(path,"a.sqlite"), b = Path.Combine(path,"b.sqlite");
         static void Exec(string path,string query)
         {
-            var code = sqlite3_open_v2(path,out var db,6,0);
-            try
-            {
-                if (code != 0 || sqlite3_exec(db,query,0,0,0) != 0) throw new IOException("SQLite check failed.");
-            }
-            finally { if (db != 0) sqlite3_close(db); }
+            using var db = new Sqlite(path,create:true);
+            db.Exec(query);
         }
         try
         {
             foreach (string f in new[]{a,b})
                 Exec(f,"CREATE TABLE settings(scope TEXT,key TEXT,value TEXT,PRIMARY KEY(scope,key));" +
                        "INSERT INTO settings VALUES('global','local-projects','{}'),('global','other','private');");
-            Exec(a,"UPDATE settings SET value='{1}' WHERE key='local-projects'; UPDATE settings SET value='source' WHERE key='other';");
+            Exec(a,"""
+                UPDATE settings SET value='{"p":{}}' WHERE key='local-projects';
+                UPDATE settings SET value='source' WHERE key='other';
+                INSERT INTO settings VALUES
+                    ('global','thread-project-assignments','{"new":{"projectKind":"local","projectId":"p"}}'),
+                    ('global','thread-project-membership-host-ids','{"new":"local"}'),
+                    ('global','projectless-thread-ids','["removed"]');
+                """);
+            Exec(b,"""
+                INSERT INTO settings VALUES
+                    ('global','thread-project-assignments','{"old":{"projectKind":"local","projectId":"p"},"removed":{"projectKind":"local","projectId":"p"},"remote":{"projectKind":"local","projectId":"p"}}'),
+                    ('global','thread-project-membership-host-ids','{"old":"local","removed":"local","remote":"remote"}');
+                """);
             Copy(a,b);
-            Exec(b,"CREATE TEMP TABLE guard(ok INT CHECK(ok=1)); INSERT INTO guard SELECT count(*) FROM settings WHERE value='{1}';" +
-                   "INSERT INTO guard SELECT count(*) FROM settings WHERE value='private'; UPDATE settings SET value='{2}' WHERE key='local-projects';");
+            Exec(b,"""
+                CREATE TEMP TABLE guard(ok INT CHECK(ok=1));
+                INSERT INTO guard SELECT count(*) FROM settings WHERE value='{"p":{}}';
+                INSERT INTO guard SELECT count(*) FROM settings WHERE value='private';
+                INSERT INTO guard SELECT count(*) FROM settings WHERE key='thread-project-assignments'
+                   AND json_extract(value,'$.old.projectId')='p' AND json_extract(value,'$.new.projectId')='p'
+                   AND json_type(value,'$.removed') IS NULL AND json_type(value,'$.remote') IS NULL;
+                INSERT INTO guard SELECT count(*) FROM settings WHERE key='thread-project-membership-host-ids'
+                   AND json_extract(value,'$.old')='local';
+                UPDATE settings SET value='{"q":{}}' WHERE key='local-projects';
+                """);
             Copy(b,a);
-            Exec(a,"CREATE TEMP TABLE guard(ok INT CHECK(ok=1)); INSERT INTO guard SELECT count(*) FROM settings WHERE value='{2}';" +
+            Exec(a,"CREATE TEMP TABLE guard(ok INT CHECK(ok=1)); INSERT INTO guard SELECT count(*) FROM settings WHERE value='{\"q\":{}}';" +
                    "INSERT INTO guard SELECT count(*) FROM settings WHERE value='source';");
             return 0;
         }
@@ -83,32 +91,39 @@ static class ProjectSidebar
     {
         if (!File.Exists(source) || !File.Exists(target))
             throw new IOException("Не найдена база боковой панели Codex.");
-        var uri = new Uri(source).AbsoluteUri.Replace("'", "''") + "?mode=ro";
-        const int readWriteUri = 0x02 | 0x40; // no CREATE
-        var result = sqlite3_open_v2(target, out var db, readWriteUri, 0);
-        try
-        {
-            if (result == 0)
-            {
-                // Abort on a changed or incomplete schema. Do not mirror unrelated
-                // settings (remote access, logins, device identity, feature flags).
-                result = sqlite3_exec(db, $"""
-                    PRAGMA busy_timeout=3500;
-                    PRAGMA trusted_schema=OFF;
-                    ATTACH DATABASE '{uri}' AS prior;
-                    BEGIN;
-                    CREATE TEMP TABLE guard (ok INTEGER CHECK(ok=1));
-                    INSERT INTO guard SELECT count(*) FROM prior.settings
-                       WHERE scope='global' AND key='local-projects' AND substr(trim(value),1,1)=char(123);
-                    INSERT INTO guard SELECT count(*) FROM main.settings
-                       WHERE scope='global' AND key='local-projects';
-                    INSERT OR REPLACE INTO main.settings(scope,key,value)
-                       SELECT scope,key,value FROM prior.settings WHERE scope='global' AND key IN ({Keys});
-                    COMMIT;
-                    """, 0, 0, 0);
-            }
-            if (result != 0) throw new IOException($"Не удалось обновить боковую панель (SQLite {result}).");
-        }
-        finally { if (db != 0) sqlite3_close(db); }
+        using var db = new Sqlite(target);
+        db.Attach(source,"prior");
+        db.Exec($"""
+            BEGIN;
+            CREATE TEMP TABLE guard (ok INTEGER CHECK(ok=1));
+            INSERT INTO guard SELECT count(*) FROM prior.settings
+               WHERE scope='global' AND key='local-projects' AND json_type(value)='object';
+            INSERT INTO guard SELECT count(*) FROM main.settings
+               WHERE scope='global' AND key='local-projects';
+            -- Keep local assignments created while the source window was stale.
+            -- Explicit moves, removals and deleted projects take precedence.
+            CREATE TEMP TABLE missing AS
+            WITH incoming AS (SELECT key, value FROM prior.settings WHERE scope='global'),
+                 existing AS (SELECT key, value FROM main.settings WHERE scope='global')
+            SELECT a.key AS id, a.value AS assignment
+            FROM json_each((SELECT value FROM existing WHERE key='thread-project-assignments')) a
+            JOIN json_each((SELECT value FROM existing WHERE key='thread-project-membership-host-ids')) h
+              ON h.key=a.key AND h.value='local'
+            WHERE json_extract(a.value,'$.projectKind')='local'
+              AND json_extract(a.value,'$.projectId') IN
+                (SELECT key FROM json_each((SELECT value FROM incoming WHERE key='local-projects')))
+              AND NOT EXISTS (SELECT 1 FROM json_each((SELECT value FROM incoming WHERE key='thread-project-assignments')) t WHERE t.key=a.key)
+              AND NOT EXISTS (SELECT 1 FROM json_each((SELECT value FROM incoming WHERE key='projectless-thread-ids')) t WHERE t.value=a.key)
+              AND NOT EXISTS (SELECT 1 FROM json_each((SELECT value FROM incoming WHERE key='thread-project-membership-host-ids')) t WHERE t.key=a.key AND t.value<>'local');
+            INSERT OR REPLACE INTO main.settings(scope,key,value)
+               SELECT scope,key,value FROM prior.settings WHERE scope='global' AND key IN ({Keys});
+            UPDATE main.settings SET value=json_patch(value,
+               (SELECT json_group_object(id,json(assignment)) FROM missing))
+               WHERE scope='global' AND key='thread-project-assignments' AND EXISTS (SELECT 1 FROM missing);
+            UPDATE main.settings SET value=json_patch(value,
+               (SELECT json_group_object(id,'local') FROM missing))
+               WHERE scope='global' AND key='thread-project-membership-host-ids' AND EXISTS (SELECT 1 FROM missing);
+            COMMIT;
+            """);
     }
 }

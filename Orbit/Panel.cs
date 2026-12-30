@@ -1,94 +1,115 @@
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
-using System.Windows.Controls.Primitives;
 
 namespace Orbit;
 
 partial class MainWindow
 {
-    static Brush Ink(string hex) => (Brush)new BrushConverter().ConvertFromString(hex)!;
     static Visibility ShowIf(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
 
-    // A small set of ribbon motifs. Drawings stay sharp at non-integer display scales.
-    static ImageSource Ribbon(string light, string mid, string shadow, int angle)
+    static ResourceDictionary Palette(bool dark) => new()
     {
-        var group = new DrawingGroup { ClipGeometry = new EllipseGeometry(new Point(24,24),24,24) };
-        using (var ctx = group.Open())
-        {
-            ctx.PushTransform(new RotateTransform(angle,24,24));
-            ctx.DrawRectangle(Ink(shadow),null,new Rect(-16,-16,80,80));
-            var shades = new[] { shadow, mid, light, mid };
-            for (var j=0; j<4; ++j)
-            {
-                ctx.PushTransform(new TranslateTransform(0, j*12-13));
-                var ribbon = new LinearGradientBrush { StartPoint = new Point(.1,.3), EndPoint = new Point(.86,.68) };
-                ribbon.GradientStops.Add(new((Color)ColorConverter.ConvertFromString(shades[(j+1)%4]),0));
-                ribbon.GradientStops.Add(new((Color)ColorConverter.ConvertFromString(light),.49));
-                ribbon.GradientStops.Add(new((Color)ColorConverter.ConvertFromString(j%2==0 ? mid : shadow),1));
-                ctx.DrawGeometry(ribbon,null,Geometry.Parse("M-20,27 Q5,-5 25,12 T68,2 V48 H-20 Z"));
-                ctx.Pop();
-            }
-            ctx.Pop();
-        }
-        group.Freeze();
-        return new DrawingImage(group);
-    }
-    static readonly (string Accent, ImageSource Icon)[] palette =
-    [
-        ("#6CE3BD",Ribbon("#A3FFE1","#36C6A4","#0B5C57",-40)),
-        ("#B5A0FF",Ribbon("#E1D8FF","#9674F5","#423282",24)),
-        ("#FFA878",Ribbon("#FFE6AB","#FF955F","#B5413D",-122)),
-        ("#7ABBFF",Ribbon("#B9E6FF","#539CFF","#273C93",65)),
-        ("#FE93C2",Ribbon("#FFD1E4","#EB679C","#85285F",-76))
-    ];
-    record MeterView(string Label, int Percent, string Remaining, string Reset, string Color);
-    static MeterView? Meter(Quota? q, string color) => q == null ? null :
-        new(q.Minutes == 300 ? "5 часов" : q.Label, 100-q.Used, q.Remaining,
-            "Сброс " + q.When, q.Used >= 90 ? "#FF897E" : color);
+        Source = new Uri(dark ? "Dark.xaml" : "Light.xaml", UriKind.Relative)
+    };
 
-    sealed record Card(Profile Source, Usage Usage, int Index, bool Selected)
+    void UpdateThemeButton()
     {
-        (string Accent, ImageSource Icon) Theme => palette[Index % palette.Length];
-        public ImageSource Avatar => Theme.Icon;
+        DarkMode.IsChecked = settings.DarkTheme;
+        Theme.Content = settings.DarkTheme ? "\uE706" : "\uE708";
+        var label = settings.DarkTheme ? "Включить светлую тему" : "Включить тёмную тему";
+        Theme.ToolTip = label;
+        AutomationProperties.SetName(Theme, label);
+    }
+
+    void ThemeClick(object sender, RoutedEventArgs e)
+    {
+        settings.DarkTheme = !settings.DarkTheme;
+        Application.Current.Resources.MergedDictionaries[0] = Palette(settings.DarkTheme);
+        UpdateThemeButton();
+        Save();
+    }
+
+    public static readonly DependencyProperty CompactProperty = DependencyProperty.RegisterAttached(
+        "Compact", typeof(bool), typeof(MainWindow), new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.Inherits));
+
+    public static bool GetCompact(DependencyObject element) => (bool)element.GetValue(CompactProperty);
+
+    void LayoutChanged(object sender, SizeChangedEventArgs e)
+    {
+        Navigation.Width = e.NewSize.Width >= 708 ? 154 : 42;
+        Cards.SetValue(CompactProperty, e.NewSize.Width < 540);
+    }
+
+    sealed class MeterView(Quota quota)
+    {
+        public string Label => quota.Minutes == 300 ? "5 часов" : quota.Label;
+        public string Remaining => quota.Remaining;
+        public string Reset => quota.When is "—" ? "Сброс неизвестен" : "Сброс " + quota.When;
+        public string Hint => $"{Label} · осталось {Remaining}. {Reset}";
+        public bool Low => quota.Used >= 90;
+        public Geometry Arc { get; } = Ring(100 - quota.Used);
+
+        // A full circle has coincident endpoints and cannot be drawn as a single arc.
+        static Geometry Ring(int percent)
+        {
+            const double center = 23, radius = 21.25;
+            if (percent <= 0) return Geometry.Empty;
+            if (percent >= 100) return new EllipseGeometry(new Point(center,center), radius, radius);
+            var angle = Math.Tau * percent / 100;
+            var end = new Point(center + radius * Math.Sin(angle), center - radius * Math.Cos(angle));
+            var arc = new StreamGeometry();
+            using (var ctx = arc.Open())
+            {
+                ctx.BeginFigure(new Point(center, center - radius), false, false);
+                ctx.ArcTo(end, new Size(radius, radius), 0, percent > 50, SweepDirection.Clockwise, true, true);
+            }
+            arc.Freeze();
+            return arc;
+        }
+    }
+
+    sealed record Card(Profile Source, Usage Usage, int Index, bool Selected, bool SingleInstance)
+    {
+        public ImageSource Avatar => Avatars.For(Index);
         public string Name => Source.Name;
+        public string Hint => Source.Name + (Source.Default || Source.SharedHistory || Source.SyncLocal
+            ? " · общие чаты и проекты" : " · отдельные чаты и проекты");
         public string Subtitle => Usage.Email ?? Usage.Description;
         public string StateText => Usage.Description;
-        public string Action => Usage.State == State.SignIn ? "Войти" : "Открыть";
-        public string Plan => Usage.Plan?.ToUpperInvariant() ?? "";
+        public bool Checking => Usage.State == State.Checking;
+        public bool NeedsSignIn => Usage.State == State.SignIn;
+        public string Action => NeedsSignIn ? "Войти" : "Открыть";
+        public string OpenHint => $"{Action} · {Name}" + (SingleInstance && !Selected
+            ? "\nПри смене профиля Codex перезапустится. Задача может прерваться." : "");
+        public string Plan => Usage.Plan is { Length: > 0 } plan ? "  ·  " + char.ToUpperInvariant(plan[0]) + plan[1..] : "";
         public Visibility HasPlan => ShowIf(Plan.Length > 0);
         public Visibility Current => ShowIf(Selected);
-        public Brush Surface => Selected
-            ? new LinearGradientBrush(Color.FromRgb(26,46,44), Color.FromRgb(23,32,35), 28)
-            : Ink("#1A1D24");
-        public string Outline => Selected ? "#407769" : "#2D313A";
-        public string Presence => Usage.State switch {
-            State.Available => "#6CE3BD", State.Exhausted => "#FF897E",
-            State.SignIn => "#F7BD73", _ => "#8590A0"
-        };
-        public MeterView? First => Meter(Usage.Windows?.ElementAtOrDefault(0), Theme.Accent);
-        public MeterView? Second => Meter(Usage.Windows?.ElementAtOrDefault(1), Theme.Accent);
-        public Visibility HasLimits => ShowIf(First != null);
-        public Visibility HasSecond => ShowIf(Second != null);
-        public GridLength SecondWidth => Second == null ? new GridLength(0) : new GridLength(1,GridUnitType.Star);
-        public GridLength Gap => new(Second == null ? 0 : 26);
+        public MeterView? First => Usage.Windows is [var first, ..] ? new(first) : null;
+        public MeterView? Second => Usage.Windows is [_, var second, ..] ? new(second) : null;
+        public Visibility HasLimits => ShowIf(Usage.Windows is { Length: > 0 });
+        public Visibility HasSecond => ShowIf(Usage.Windows is { Length: > 1 });
+        public GridLength SecondWidth => Usage.Windows is { Length: > 1 } ? new GridLength(1,GridUnitType.Star) : new GridLength(0);
         public string? Note => Usage.Error ?? (Usage.Email != null && Usage.State != State.Available ? Usage.Description : null);
         public Visibility HasNote => ShowIf(!string.IsNullOrWhiteSpace(Note));
-        public string NoteColor => Usage.State == State.Checking ? "#AAB4C2" : "#FFAF91";
     }
 
     void Render()
     {
         SingleHint.Text = settings.SingleInstance
-            ? "Перезапуск при смене профиля может прервать задачу"
-            : "Профили открываются в отдельных окнах";
+            ? "При смене профиля Codex перезапустится. Текущая задача может прерваться."
+            : "Каждый профиль открывается в отдельном окне.";
         Mode.Text = settings.Automatic
-            ? "При исчерпании лимита — следующий доступный профиль"
-            : "Выбор профиля вручную";
+            ? "Когда лимит закончится, Shift откроет следующий доступный профиль."
+            : "Вы выбираете профиль вручную.";
+        QuickAuto.ToolTip = Mode.Text + "\n" + SingleHint.Text;
+        Add.ToolTip = "Добавить профиль\n" + SingleHint.Text;
         CountLabel.Text = settings.Profiles.Count.ToString();
         Intro.Visibility = ShowIf(settings.Profiles.Count == 1);
-        var next = settings.Profiles.Select((p,i) => new Card(p, readings.GetValueOrDefault(p.Id, pending), i, p.Id == selected)).ToArray();
+        var next = settings.Profiles.Select((p,i) => new Card(p, readings.GetValueOrDefault(p.Id, pending), i, p.Id == selected, settings.SingleInstance)).ToArray();
         // Keep keyboard focus and open menus on unaffected cards when a reading arrives.
         if (Cards.ItemsSource is not System.Collections.ObjectModel.ObservableCollection<Card> collection ||
             collection.Count != next.Length)
@@ -104,26 +125,37 @@ partial class MainWindow
             ? new DoubleAnimation(0,360,TimeSpan.FromSeconds(1.15)){ RepeatBehavior = RepeatBehavior.Forever }
             : null);
     }
-    async void OpenClick(object sender, RoutedEventArgs e) =>
-        await Open(((Card)((Button)sender).DataContext).Source);
-
-    void MenuClick(object sender, RoutedEventArgs e)
+    async void CardClick(object sender, RoutedEventArgs e)
     {
-        var button = (Button)sender;
-        var p = ((Card)button.DataContext).Source;
-        var menu = new ContextMenu { PlacementTarget = button, Placement = PlacementMode.Bottom,
-            Background = Ink("#242832"), BorderBrush = Ink("#3A404A"), Foreground = Ink("#EEF1F5"), Padding = new Thickness(4) };
-        void Item(string text, Action<Profile> action, string color)
+        if (e.OriginalSource is not Button { DataContext: Card card } button) return;
+        if (button.Tag is "Open") await Open(card.Source);
+        else if (button.Tag is "Menu") ShowMenu(button, card.Source);
+    }
+
+    void ShowMenu(Button button, Profile p)
+    {
+        var menu = new ContextMenu
         {
-            var template = (ControlTemplate)FindResource("ProfileCommand");
-            var item = new MenuItem { Header = text, Foreground = Ink(color), Template = template };
+            PlacementTarget = button, Placement = PlacementMode.Bottom,
+            Style = (Style)FindResource("ProfileMenu")
+        };
+        void Item(string text, string icon, Action<Profile> action, string color = "Ink")
+        {
+            var item = new MenuItem
+            {
+                Header = text, Tag = icon, Foreground = (Brush)FindResource(color),
+                Template = (ControlTemplate)FindResource("ProfileCommand")
+            };
             item.Click += (_,_) => action(p);
             menu.Items.Add(item);
         }
-        Item("Переименовать",Rename,"#EEF1F5");
-        if (!p.Default) Item("Убрать из списка",Remove,"#FF9E93");
+        Item("Переименовать", "\uE70F", Rename);
+        if (!p.Default && !p.SharedHistory)
+            Item(p.SyncLocal ? "Отключить синхронизацию" : "Синхронизировать чаты и проекты", "\uE895", ToggleSync);
+        if (!p.Default) Item("Убрать из списка", "\uE74D", Remove, "Danger");
         menu.IsOpen = true;
     }
+
     void MinimizeClick(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
     void MaximizeClick(object sender, RoutedEventArgs e) =>
         WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
@@ -135,5 +167,6 @@ partial class MainWindow
         Layout.Margin = new Thickness(expanded ? 8 : 0);
         Expand.Content = expanded ? "\uE923" : "\uE922";
         Expand.ToolTip = expanded ? "Восстановить" : "Развернуть";
+        AutomationProperties.SetName(Expand, (string)Expand.ToolTip);
     }
 }

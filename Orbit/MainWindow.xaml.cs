@@ -1,6 +1,4 @@
 using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Media;
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 
@@ -9,8 +7,10 @@ namespace Orbit;
 partial class MainWindow : Window
 {
     readonly Settings settings;
+    readonly bool preview;
     readonly Forms.NotifyIcon tray;
     readonly CancellationTokenSource stop = new();
+    CancellationTokenSource polling = new();
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(60) };
     readonly DispatcherTimer loginTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     readonly Dictionary<Guid,DateTime> awaitingLogin = [];
@@ -27,8 +27,15 @@ partial class MainWindow : Window
 
     internal MainWindow(Settings data, bool preview = false)
     {
-        InitializeComponent();
         settings = data;
+        this.preview = preview;
+        var resources = Application.Current.Resources.MergedDictionaries;
+        resources.Add(Palette(settings.DarkTheme));
+        resources.Add(new ResourceDictionary { Source = new Uri("Controls.xaml", UriKind.Relative) });
+        InitializeComponent();
+        if (settings.Profiles.Count < 3) Height = 490;
+        if (!preview) Height = Math.Min(Height, SystemParameters.WorkArea.Height);
+        UpdateThemeButton();
         var icon = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!) ?? System.Drawing.SystemIcons.Application;
         Icon = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(icon.Handle, Int32Rect.Empty,
             System.Windows.Media.Imaging.BitmapSizeOptions.FromWidthAndHeight(48,48));
@@ -40,7 +47,14 @@ partial class MainWindow : Window
         tray.ContextMenuStrip.Items.Add("Обновить лимиты", null, async (_,_) => await Refresh());
         tray.ContextMenuStrip.Items.Add("Выйти из Shift", null, (_,_) => Quit());
         Closing += (_,e) => { if (!closing) { e.Cancel = true; Hide(); } };
-        Application.Current.Exit += (_,_) => { closing = true; ProfileWindows.RestoreAll(); stop.Cancel(); tray.Dispose(); };
+        Application.Current.Exit += (_,_) =>
+        {
+            closing = true;
+            if (!preview) ProfileWindows.RestoreAll();
+            stop.Cancel();
+            polling.Cancel();
+            tray.Dispose();
+        };
         Auto.IsChecked = settings.Automatic;
         Single.IsChecked = settings.SingleInstance;
         if (preview)
@@ -60,7 +74,7 @@ partial class MainWindow : Window
                 readings[settings.Profiles[1].Id] = new(State.SignIn);
                 readings[settings.Profiles[2].Id] = new(State.Exhausted, "studio@example.org", "plus", [new(100,300,1797381780)]);
             }
-            Status.Text = "Демонстрация  ·  пример данных";
+            Status.Text = "Демонстрационные данные";
         }
         timer.Tick += async (_,_) => await Refresh();
         loginTimer.Tick += (_,_) =>
@@ -89,6 +103,7 @@ partial class MainWindow : Window
     }
     void Quit()
     {
+        if (!Add.IsEnabled) { Notify("Дождитесь завершения переключения профиля."); return; }
         closing = true;
         timer.Stop();
         loginTimer.Stop();
@@ -109,7 +124,7 @@ partial class MainWindow : Window
     }
     void CheckSignIns()
     {
-        if (closing || desktop == null) return;
+        if (closing || desktop == null || !Add.IsEnabled || awaitingLogin.Count == 0) return;
         foreach (var profile in settings.Profiles.ToArray())
         {
             if (!awaitingLogin.TryGetValue(profile.Id, out var stamp) || reading.Contains(profile.Id)) continue;
@@ -120,11 +135,12 @@ partial class MainWindow : Window
     async Task UpdateProfile(Profile profile, string cli)
     {
         var id = profile.Id;
-        if (!reading.Add(id)) return;
+        if (closing || !Add.IsEnabled || !reading.Add(id)) return;
+        var token = polling.Token;
         try
         {
             var before = profile.SessionStamp();
-            var value = await Reader.Read(cli, profile, stop.Token, account =>
+            var value = await Reader.Read(cli, profile, token, account =>
             {
                 if (closing || !settings.Profiles.Any(p => p.Id == id)) return;
                 awaitingLogin.Remove(id);
@@ -134,7 +150,7 @@ partial class MainWindow : Window
                 if (previous?.State == State.SignIn) Status.Text = $"Вход в «{profile.Name}» выполнен.";
                 Render();
             });
-            if (closing || !settings.Profiles.Any(p => p.Id == id)) return;
+            if (closing || token.IsCancellationRequested || !settings.Profiles.Any(p => p.Id == id)) return;
             if (value.State == State.SignIn) awaitingLogin[id] = before;
             else awaitingLogin.Remove(id);
             readings[id] = value;
@@ -167,14 +183,14 @@ partial class MainWindow : Window
             // In the tray, avoid polling inactive profiles unless we need to select one.
             bool activeOnly = settings.SingleInstance && !IsVisible;
             var poll = activeOnly ? profiles.Where(p => windows.ContainsKey(p.Id)).ToArray() : profiles;
-            using var gate = new SemaphoreSlim(settings.SingleInstance ? 1 : 2);
+            using var gate = new SemaphoreSlim(2);
             await Task.WhenAll(poll.Select(async p => {
                 await gate.WaitAsync(stop.Token);
                 try { await UpdateProfile(p, desktop.Cli); }
                 finally { gate.Release(); }
             }));
             if (!Add.IsEnabled || closing) return;
-            Status.Text = $"Обновлено в {DateTime.Now:HH:mm}  ·  раз в минуту";
+            Status.Text = $"Обновлено в {DateTime.Now:HH:mm}";
             if (current != null && settings.Profiles.Contains(current) && foreground == Desktop.Foreground() &&
                 readings.GetValueOrDefault(current.Id)?.State == State.Exhausted && !notified.Contains(current.Id))
             {
@@ -214,43 +230,76 @@ partial class MainWindow : Window
         Add.IsEnabled = Single.IsEnabled = Cards.IsEnabled = false;
         try
         {
-            desktop ??= await Desktop.Find();
+            // A helper app-server opens the same databases as the desktop.
+            // Drain in-flight readers before closing the old profile.
+            polling.Cancel();
+            while (reading.Count != 0) await Task.Delay(25,stop.Token);
+            polling.Dispose();
+            polling = new();
+            if (desktop == null || !File.Exists(desktop.Cli)) desktop = await Desktop.Find();
             var windows = await desktop.Windows(settings.Profiles);
             if (expected != null && (!settings.Automatic || expected != Desktop.Foreground())) return;
             var previous = windows.Count == 1 ? windows.Keys.First() : settings.LastSharedProfile;
+            var prior = settings.Profiles.FirstOrDefault(x => x.Id == previous);
+            WindowPosition? placement = null;
+            bool singleSource = windows.Count == 1;
+            var participants = settings.Profiles.ToArray();
+            bool sync = participants.Any(LocalHistory.Participates) &&
+                (p.Default || p.SyncLocal || prior?.SyncLocal == true);
             if (!windows.ContainsKey(p.Id)) ProjectSidebar.Validate(p);
+            if (settings.SingleInstance && sync && !windows.ContainsKey(p.Id))
+                await Task.Run(() => LocalHistory.Validate(participants));
             if (settings.SingleInstance && windows.Keys.Any(key => key != p.Id))
             {
                 Status.Text = "Завершаю предыдущий экземпляр Codex…";
+                if (singleSource) placement = desktop.Capture(windows.Values.First());
                 if (expected.HasValue && windows.Count != 1)
                 {
                     Notify("Запущено несколько профилей. Выберите нужный вручную.");
                     return;
                 }
-                if (!await desktop.LeaveOnly(settings.Profiles.ToArray(), p.Id, stop.Token, expected: expected))
+                if (!await desktop.LeaveOnly(participants, p.Id, stop.Token, expected: expected, snapshot: windows))
                 {
                     Notify("Codex не закрылся. Проверьте запрос на выход или нажмите Ctrl+Q в Codex и повторите.");
                     return;
                 }
                 expected = null;
-                windows = await desktop.Windows(settings.Profiles);
                 if (closing || windows.Keys.Any(key => key != p.Id)) return;
                 selected = null;
             }
             if (settings.SingleInstance && windows.Count == 0 && !closing)
             {
-                var prior = settings.Profiles.FirstOrDefault(x => x.Id == previous);
-                Status.Text = "Обновляю список проектов…";
-                await Task.Run(() => ProjectSidebar.Transfer(prior, p));
+                bool initial = sync && participants.Any(x => LocalHistory.Participates(x) && !x.SyncReady);
+                Status.Text = initial ? "Создаю резервную копию и объединяю чаты. Первый перенос дольше обычного…" :
+                    "Обновляю чаты и проекты…";
+                var backup = Path.Combine(Settings.Root,"Backups","sync-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"));
+                await Task.Run(() =>
+                {
+                    ProjectSidebar.Transfer(prior,p);
+                    if (sync) LocalHistory.Transfer(participants,prior,p,backup);
+                    if (singleSource && prior != null) WindowPosition.Seed(prior.Home,p.Home);
+                });
+                if (initial)
+                {
+                    for (int i=0; i<settings.Profiles.Count; i++)
+                        if (LocalHistory.Participates(settings.Profiles[i]))
+                            settings.Profiles[i] = settings.Profiles[i] with { SyncReady = true };
+                    Save();
+                    if ((await desktop.Windows(settings.Profiles)).Count != 0)
+                    {
+                        Notify("За время переноса открылось окно Codex. Выберите профиль ещё раз.");
+                        return;
+                    }
+                }
                 if (closing) return;
             }
             Status.Text = $"Открываю «{p.Name}»…";
-            bool ok = await desktop.Open(p, windows.GetValueOrDefault(p.Id), expected);
+            bool ok = await desktop.Open(p, windows.GetValueOrDefault(p.Id), expected, placement: placement);
             if (closing) return;
             knownWindows = await desktop.Windows(settings.Profiles);
             if (knownWindows.Count == 1) selected = knownWindows.Keys.First();
             if (settings.SingleInstance && knownWindows.Count == 1 && selected == p.Id &&
-                (p.Default || p.SharedHistory) && settings.LastSharedProfile != p.Id)
+                (p.Default || p.SharedHistory || p.SyncLocal) && settings.LastSharedProfile != p.Id)
             {
                 settings.LastSharedProfile = p.Id;
                 Save();
@@ -268,6 +317,7 @@ partial class MainWindow : Window
     }
     bool Save()
     {
+        if (preview) return true;
         try { settings.Save(); return true; }
         catch (Exception ex) { Status.Text = "Настройки не сохранены. " + ex.Message; return false; }
     }
@@ -302,21 +352,27 @@ partial class MainWindow : Window
     void HideClick(object sender, RoutedEventArgs e) => Hide();
     async void RefreshClick(object sender, RoutedEventArgs e) => await Refresh();
 
+    void ToggleSync(Profile p)
+    {
+        int i = settings.Profiles.IndexOf(p);
+        if (i < 0 || !Add.IsEnabled || p.Default || p.SharedHistory) return;
+        if (!p.SyncLocal && new ProfileDialog(this, "Подключить синхронизацию?", "Подключить",
+            "Локальные чаты и проекты этого профиля станут доступны основному и другим подключённым профилям. " +
+            "При продолжении чата его контекст может быть отправлен с другого аккаунта. Уже перенесённые копии останутся после отключения.").ShowDialog() != true) return;
+        settings.Profiles[i] = p with { SyncLocal = !p.SyncLocal, SyncReady = false };
+        if (!Save()) settings.Profiles[i] = p;
+        else Status.Text = p.SyncLocal ? "Синхронизация отключена. Копии сохранены." :
+            "Чаты и проекты объединятся при следующей смене профиля в режиме одного экземпляра.";
+        Render();
+    }
+
     void Rename(Profile p)
     {
-        var edit = new TextBox { Background = Ink("#171B21"), Foreground = Brushes.White, CaretBrush = Brushes.White, BorderBrush = Ink("#3C7368"), Text = p.Name, MaxLength = 36, Padding = new Thickness(9) };
-        var ok = new Button { Style = (Style)FindResource(typeof(Button)), Content = "Сохранить", IsDefault = true, Margin = new Thickness(0,12,0,0) };
-        var content = new StackPanel { Margin = new Thickness(16) };
-        content.Children.Add(edit);
-        content.Children.Add(ok);
-        var dialog = new Window { Content = content, Owner = this, Title = "Shift · Имя профиля", Background = Ink("#101216"), Width = 340, FontSize = 15,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize };
-        ok.Click += (_,_) => dialog.DialogResult = true;
-        dialog.Loaded += (_,_) => { edit.Focus(); edit.SelectAll(); };
-        if (dialog.ShowDialog() != true || string.IsNullOrWhiteSpace(edit.Text)) return;
+        var name = new ProfileDialog(this, "Имя профиля", "Сохранить").EditName(p.Name);
+        if (name == null) return;
         int i = settings.Profiles.IndexOf(p);
         if (i < 0) return;
-        settings.Profiles[i] = p with { Name = edit.Text.Trim() };
+        settings.Profiles[i] = p with { Name = name };
         if (!Save()) settings.Profiles[i] = p;
         Render();
     }
@@ -328,8 +384,9 @@ partial class MainWindow : Window
             _ = Refresh();
             return;
         }
-        if (MessageBox.Show(this, $"Убрать «{p.Name}» из Shift? Сначала выйдите из аккаунта в его окне Codex, если хотите завершить сеанс. Данные останутся в папке:\n{p.Directory}",
-            "Профили", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        if (new ProfileDialog(this, $"Убрать «{p.Name}» из Shift?", "Убрать",
+            $"Сначала выйдите из аккаунта в его окне Codex, если хотите завершить сеанс. Данные останутся в папке:\n{p.Directory}",
+            destructive: true).ShowDialog() != true) return;
         int i = settings.Profiles.IndexOf(p);
         settings.Profiles.Remove(p);
         if (!Save()) settings.Profiles.Insert(i,p);
@@ -339,4 +396,3 @@ partial class MainWindow : Window
         Render();
     }
 }
-

@@ -15,6 +15,8 @@ record Profile(Guid Id, string Name)
     // Only enrolled profiles use the primary Codex data store. Authentication
     // and the desktop's browser session still belong to the individual profile.
     public bool SharedHistory { get; init; }
+    public bool SyncLocal { get; init; }
+    public bool SyncReady { get; init; }
     public static readonly Profile Main = new(Guid.Empty, "Основной");
     [JsonIgnore] public bool Default => Id == Guid.Empty;
     [JsonIgnore] public string Directory => Path.Combine(Settings.Root, "Profiles", Id.ToString("N"));
@@ -32,6 +34,7 @@ class Settings
     public List<Profile> Profiles { get; set; } = [Profile.Main];
     public bool Automatic { get; set; } = true;
     public bool SingleInstance { get; set; } = true;
+    public bool DarkTheme { get; set; }
     public Guid? LastSharedProfile { get; set; }
     public static Settings Load()
     {
@@ -59,7 +62,7 @@ record Quota(int Used, int? Minutes, long? Reset)
     };
     public string Remaining => $"{100 - Used}%";
     public string When => Reset is > 0 and < 253402300799
-        ? DateTimeOffset.FromUnixTimeSeconds(Reset.Value).LocalDateTime.ToString("dd.MM · HH:mm") : "—";
+        ? DateTimeOffset.FromUnixTimeSeconds(Reset.Value).LocalDateTime.ToString("dd.MM, HH:mm") : "—";
 }
 record Usage(State State, string? Email = null, string? Plan = null, Quota[]? Windows = null, string? Error = null)
 {
@@ -109,7 +112,8 @@ static class Selection
         if (!settings.Automatic || !readings.TryGetValue(current.Id, out var source) ||
             source.State != State.Exhausted || string.IsNullOrWhiteSpace(source.Email)) return null;
         var list = settings.Profiles;
-        int index = list.IndexOf(current);
+        int index = list.FindIndex(x => x.Id == current.Id);
+        if (index < 0) return null;
         for (int i = 1; i < list.Count; i++)
         {
             var candidate = list[(index + i) % list.Count];
